@@ -1,0 +1,15 @@
+{
+  "name": "macrochecker-web",
+  "version": "1.0.0",
+  "description": "Static web UI for MacroChecker",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.js"
+  },
+  "dependencies": {
+    "jszip": "^3.10.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.21.5"
+  }
+}

@@ -1,0 +1,1115 @@
+--- /Users/CiaranIMCC/Desktop/macrochecker/webapp/src/lib/vba.js	2025-11-24 08:13:28
++++ /tmp/vba_new.js	2025-11-24 08:23:59
+@@ -1,604 +1,555 @@
+ import JSZip from "jszip";
+ import { CompoundFile } from "./cfb.js";
+-function parseDirStream(data, log) {
+-	const modules = [];
+-	const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+-	let offset = 0;
++import { timestamp } from "./utils.js";
+ 
+-	const preview = Array.from(data.slice(0, Math.min(32, data.length)))
+-		.map((b) => b.toString(16).padStart(2, "0"))
+-		.join(" ");
+-	log.push(timestamp(`Dir stream: ${data.length} bytes, starts: ${preview}`));
++const ZIP_SIGNATURE = 0x504b0304;
++const CFB_SIGNATURE_LOW = 0xe011cfd0;
++const CFB_SIGNATURE_HIGH = 0xa1b11ae1;
+ 
+-	const readUint16At = (pos) => view.getUint16(pos, true);
+-	const readUint32At = (pos) => view.getUint32(pos, true);
++const latinDecoder = (() => {
++    const labels = ["windows-1252", "latin1", "utf-8"];
++    for (const label of labels) {
++        try {
++            return new TextDecoder(label, { fatal: false });
++        } catch (error) {
++            continue;
++        }
++    }
++    return new TextDecoder();
++})();
+ 
+-	const parseModuleAt = (startOffset) => {
+-		let cursor = startOffset;
+-		const ensure = (bytes) => {
+-			if (cursor + bytes > data.length) throw new Error("Module record truncated");
+-		};
+-		const readUint16 = () => {
+-			ensure(2);
+-			const value = view.getUint16(cursor, true);
+-			cursor += 2;
+-			return value;
+-		};
+-		const readUint32 = () => {
+-			ensure(4);
+-			const value = view.getUint32(cursor, true);
+-			cursor += 4;
+-			return value;
+-		};
+-		const readBytes = (length) => {
+-			ensure(length);
+-			const slice = data.subarray(cursor, cursor + length);
+-			cursor += length;
+-			return slice;
+-		};
+-		const skipBytes = (length) => {
+-			ensure(length);
+-			cursor += length;
+-		};
++export async function extractVbaFromBuffer(buffer, log) {
++    const view = new DataView(buffer);
+ 
+-		const moduleId = readUint16();
+-		if (moduleId !== 0x0019) {
+-			return null;
+-		}
+-		const module = { name: "", streamName: "", textOffset: 0 };
+-		const nameSize = readUint32();
+-		module.name = decodeToText(readBytes(nameSize)).replace(/\0/g, "").trim();
+-		log.push(timestamp(`Found module name: "${module.name}"`));
++    if (view.byteLength >= 8) {
++        const sig = Array.from(new Uint8Array(buffer, 0, Math.min(8, buffer.byteLength)))
++            .map((b) => b.toString(16).padStart(2, "0"))
++            .join(" ");
++        log.push(timestamp(`File signature: ${sig}`));
++    }
+ 
+-		let nextId = readUint16();
+-		while (nextId !== 0x002b) {
+-			switch (nextId) {
+-				case 0x0047: { // MODULENAMEUNICODE
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001a: { // MODULESTREAMNAME
+-					const streamSize = readUint32();
+-					module.streamName = decodeToText(readBytes(streamSize)).replace(/\0/g, "").trim();
+-					log.push(timestamp(`Module "${module.name}" stream: ${module.streamName}`));
+-					const reserved = readUint16();
+-					if (reserved !== 0x0032) {
+-						log.push(timestamp(`Unexpected MODULESTREAMNAME reserved value 0x${reserved.toString(16)}`));
+-					}
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001c: {
+-					const docSize = readUint32();
+-					skipBytes(docSize);
+-					const reserved = readUint16();
+-					if (reserved !== 0x0048) {
+-						log.push(timestamp(`Unexpected MODULEDOCSTRING reserved value 0x${reserved.toString(16)}`));
+-					}
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x0031: {
+-					const size = readUint32();
+-					if (size >= 4) {
+-						module.textOffset = view.getUint32(cursor, true);
+-					}
+-					skipBytes(size);
+-					log.push(timestamp(`Module "${module.name}" offset: ${module.textOffset}`));
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001e:
+-				case 0x002c:
+-				case 0x0021:
+-				case 0x0022:
+-				case 0x0025:
+-				case 0x0028: {
+-					const size = readUint32();
+-					skipBytes(size);
+-					nextId = readUint16();
+-					break;
+-				}
+-				default: {
+-					const size = readUint32();
+-					skipBytes(size);
+-					if (cursor + 2 <= data.length) {
+-						nextId = readUint16();
+-					} else {
+-						nextId = 0x002b;
+-					}
+-					break;
+-				}
+-			}
+-		}
+-		// Terminator (0x002B) includes 4-byte reserved field
+-		const terminator = readUint16();
+-		if (terminator === 0x002b) {
+-			const reserved = readUint32();
+-			if (reserved !== 0) {
+-				log.push(timestamp(`Module "${module.name}" terminator reserved value ${reserved}`));
+-			}
+-		}
+-		return { module, nextOffset: cursor };
+-	};
++    if (isZip(view)) {
++        log.push(timestamp("Detected OpenXML container (ZIP)."));
++        return extractFromZip(buffer, log);
++    }
++    if (isCompoundFile(view)) {
++        log.push(timestamp("Detected compound binary container."));
++        return extractFromCompound(buffer, log);
++    }
+ 
+-	let recordCount = 0;
+-	while (offset + 6 <= data.length) {
+-		const recordId = readUint16At(offset);
+-		const recordSize = readUint32At(offset + 2);
+-		recordCount += 1;
+-		if (recordId === 0x0019) {
+-			const result = parseModuleAt(offset);
+-			if (result) {
+-				modules.push(result.module);
+-				offset = result.nextOffset;
+-				continue;
+-			}
+-		}
+-		const nextOffset = offset + 6 + recordSize;
+-		if (recordSize < 0 || nextOffset > data.length) {
+-			log.push(timestamp(`Suspicious record size: ${recordSize} at record ${recordCount}, stopping`));
+-			break;
+-		}
+-		offset = nextOffset;
+-		if (recordCount > 6000) {
+-			log.push(timestamp("Record limit reached"));
+-			break;
+-		}
+-	}
++    log.push(timestamp("Attempting ZIP extraction as fallback..."));
++    try {
++        return await extractFromZip(buffer, log);
++    } catch (zipError) {
++        log.push(timestamp(`ZIP fallback failed: ${zipError.message}`));
++    }
+ 
+-	log.push(timestamp(`Parsed ${recordCount} records, found ${modules.length} module(s)`));
+-	return modules;
++    throw new Error("Unsupported file container. Provide a macro-enabled Office document.");
+ }
+-				// Final attempt: legacy heuristic offsets
+-				log.push(timestamp(`  Falling back to heuristic offsets...`));
+-				const baseOffsets = textOffset ? [textOffset] : [];
+-				for (const offset of [...baseOffsets, 0, 3, 7, 9, 12, 16]) {
+-					if (offset >= data.length) break;
+-					const sourceData = data.subarray(offset);
+-					text = decompressModule(sourceData, log);
+-					if (text && text.length > 10 && /[a-z]/i.test(text)) {
+-						log.push(timestamp(`  Heuristic offset ${offset} produced code`));
+-						break;
+-					}
+-				}
+-			}
+-		}
+-		
+-		if (text && text.trim().length > 0 && /[a-z]/i.test(text)) {
+-			// The decompressed data contains metadata records followed by source code
+-			// Try to extract just the VBA source code portion
+-			text = extractVbaSourceFromDecompressed(text);
+-			
+-			if (text && text.trim().length > 0) {
+-				modules.push({ name: entry.name, source: text });
+-				log.push(timestamp(`  Extracted ${text.length} chars of VBA code`));
+-			} else {
+-				log.push(timestamp(`  No valid VBA source found after filtering`));
+-			}
+-		} else {
+-			log.push(timestamp(`  No valid VBA code found`));
+-		}
+-	}
+-	
+-	modules.sort((a, b) => a.name.localeCompare(b.name));
+-	log.push(timestamp(`Extracted ${modules.length} module(s) from VBA project.`));
+-	const rawCode = modules.map((m) => `''' Module: ${m.name} '''\n${m.source}`).join("\n\n");
+-	return { modules, rawCode };
++
++function isZip(view) {
++    if (view.byteLength < 4) return false;
++    const sig = view.getUint32(0, true);
++    return sig === 0x04034b50 || sig === 0x06054b50 || sig === 0x08074b50;
+ }
+ 
+-function parseDirStream(data, log) {
+-	const modules = [];
+-	const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+-	let offset = 0;
++function isCompoundFile(view) {
++    if (view.byteLength < 8) return false;
++    const low = view.getUint32(0, true);
++    const high = view.getUint32(4, true);
++    return low === CFB_SIGNATURE_LOW && high === CFB_SIGNATURE_HIGH;
++}
+ 
+-	const preview = Array.from(data.slice(0, Math.min(32, data.length)))
+-		.map((b) => b.toString(16).padStart(2, "0"))
+-		.join(" ");
+-	log.push(timestamp(`Dir stream: ${data.length} bytes, starts: ${preview}`));
++async function extractFromZip(buffer, log) {
++    const zip = await JSZip.loadAsync(buffer);
++    const fileList = Object.keys(zip.files);
++    log.push(timestamp(`ZIP contains ${fileList.length} entries`));
+ 
+-	const remaining = () => data.length - offset;
+-	const readUint16 = () => {
+-		if (remaining() < 2) throw new Error("dir stream truncated while reading UInt16");
+-		const value = view.getUint16(offset, true);
+-		offset += 2;
+-		return value;
+-	};
+-	const readUint32 = () => {
+-		if (remaining() < 4) throw new Error("dir stream truncated while reading UInt32");
+-		const value = view.getUint32(offset, true);
+-		offset += 4;
+-		return value;
+-	};
+-	const readBytes = (length) => {
+-		if (length < 0 || remaining() < length) throw new Error("dir stream truncated while reading bytes");
+-		const slice = data.subarray(offset, offset + length);
+-		offset += length;
+-		return slice;
+-	};
+-	const skipBytes = (length) => {
+-		if (length < 0 || remaining() < length) throw new Error("dir stream truncated while skipping bytes");
+-		offset += length;
+-	};
++    const vbaEntry = Object.values(zip.files).find((file) => /vbaproject\.bin$/i.test(file.name));
++    if (!vbaEntry) {
++        log.push(timestamp(`Sample files: ${fileList.slice(0, 10).join(", ")}`));
++        log.push(timestamp("No vbaProject.bin found in archive."));
++        return { modules: [], rawCode: "" };
++    }
+ 
+-	const parseModuleRecord = () => {
+-		const module = { name: "", streamName: "", textOffset: 0 };
+-		const moduleId = readUint16();
+-		if (moduleId !== 0x0019) {
+-			throw new Error(`Unexpected module record id 0x${moduleId.toString(16)}`);
+-		}
+-		const nameSize = readUint32();
+-		module.name = decodeToText(readBytes(nameSize)).replace(/\0/g, "").trim();
+-		log.push(timestamp(`Found module name: "${module.name}"`));
++    const bin = await vbaEntry.async("arraybuffer");
++    log.push(timestamp(`Found VBA storage at ${vbaEntry.name} (${bin.byteLength} bytes)`));
++    return extractFromCompound(bin, log);
++}
+ 
+-		let nextId = readUint16();
++function extractFromCompound(buffer, log) {
++    const compound = new CompoundFile(buffer);
++    const entries = compound.listEntries();
++    log.push(timestamp(`Compound file has ${entries.length} entries`));
+ 
+-		while (nextId !== null && nextId !== 0x002b && remaining() > 0) {
+-			switch (nextId) {
+-				case 0x0047: { // MODULENAMEUNICODE
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001a: { // MODULESTREAMNAME
+-					const streamSize = readUint32();
+-					module.streamName = decodeToText(readBytes(streamSize)).replace(/\0/g, "").trim();
+-					log.push(timestamp(`Module "${module.name}" stream: ${module.streamName}`));
+-					const reserved = readUint16();
+-					if (reserved !== 0x0032) {
+-						log.push(timestamp(`Unexpected MODULESTREAMNAME reserved value 0x${reserved.toString(16)}`));
+-					}
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001c: { // MODULEDOCSTRING
+-					const docSize = readUint32();
+-					skipBytes(docSize);
+-					const reserved = readUint16();
+-					if (reserved !== 0x0048) {
+-						log.push(timestamp(`Unexpected MODULEDOCSTRING reserved value 0x${reserved.toString(16)}`));
+-					}
+-					const unicodeSize = readUint32();
+-					skipBytes(unicodeSize);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x0031: { // MODULEOFFSET
+-					const size = readUint32();
+-					if (size >= 4) {
+-						module.textOffset = view.getUint32(offset, true);
+-					}
+-					skipBytes(size);
+-					log.push(timestamp(`Module "${module.name}" offset: ${module.textOffset}`));
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x001e: // MODULEHELPCONTEXT
+-				case 0x002c: // MODULECOOKIE
+-				case 0x0021: // MODULETYPE procedural
+-				case 0x0022: // MODULETYPE document/class
+-				case 0x0025: // MODULEREADONLY
+-				case 0x0028: { // MODULEPRIVATE
+-					const size = readUint32();
+-					skipBytes(size);
+-					nextId = readUint16();
+-					break;
+-				}
+-				case 0x002b: { // TERMINATOR
+-					break;
+-				}
+-				default: {
+-					// Unknown record, skip using declared size
+-					const size = readUint32();
+-					skipBytes(size);
+-					nextId = readUint16();
+-					break;
+-				}
+-			}
+-			if (nextId === 0x002b) {
+-				// Terminator record includes 4 byte reserved field
+-				const reserved = readUint32();
+-				if (reserved !== 0) {
+-					log.push(timestamp(`Module "${module.name}" terminator reserved value ${reserved}`));
+-				}
+-				break;
+-			}
+-		}
+-		return module;
+-	};
++    const moduleOffsets = new Map();
++    const dirEntry = entries.find((entry) => entry.fullPath && /\/vba\/dir$/i.test(entry.fullPath));
++    if (dirEntry) {
++        const dirData = compound.readStream(dirEntry);
++        if (dirData && dirData.length) {
++            try {
++                const dirBytes = decompressModuleToBytes(dirData, log);
++                const dirModules = parseDirStream(dirBytes, log);
++                dirModules.forEach((mod) => {
++                    const keys = new Set();
++                    if (mod.streamName) keys.add(mod.streamName.toLowerCase());
++                    if (mod.name) keys.add(mod.name.toLowerCase());
++                    keys.forEach((key) => moduleOffsets.set(key, mod.textOffset || 0));
++                });
++                log.push(timestamp(`Dir stream provided offsets for ${dirModules.length} module(s)`));
++            } catch (error) {
++                log.push(timestamp(`Failed to parse dir stream: ${error.message}`));
++            }
++        }
++    } else {
++        log.push(timestamp("No dir stream found in VBA project"));
++    }
+ 
+-	let recordCount = 0;
+-	while (offset + 6 <= data.length) {
+-		const recordId = readUint16();
+-		const recordSize = readUint32();
+-		recordCount += 1;
+-		if (recordId === 0x000f) { // PROJECTMODULES
+-			if (recordSize < 2 || recordSize > remaining()) {
+-				log.push(timestamp(`Invalid PROJECTMODULES size ${recordSize}`));
+-				break;
+-			}
+-			const moduleCount = view.getUint16(offset, true);
+-			skipBytes(recordSize);
+-			log.push(timestamp(`dir stream reports ${moduleCount} module record(s)`));
+-			for (let i = 0; i < moduleCount && remaining() > 0; i += 1) {
+-				try {
+-					const module = parseModuleRecord();
+-					modules.push(module);
+-				} catch (error) {
+-					log.push(timestamp(`Failed to parse module ${i + 1}: ${error.message}`));
+-					break;
+-				}
+-			}
+-			break;
+-		}
+-		if (recordSize < 0 || recordSize > remaining()) {
+-			log.push(timestamp(`Suspicious record size: ${recordSize} at record ${recordCount}, stopping`));
+-			break;
+-		}
+-		skipBytes(recordSize);
+-		if (recordCount > 4000) {
+-			log.push(timestamp("Record limit reached"));
+-			break;
+-		}
+-	}
++    const modules = [];
+ 
+-	log.push(timestamp(`Parsed ${recordCount} records, found ${modules.length} module(s)`));
+-	return modules;
++    for (const entry of entries) {
++        if (!entry.fullPath) continue;
++        if (entry.objectType !== 2) continue;
++        if (!/\/vba\//i.test(entry.fullPath)) continue;
++        if (/\b(dir|_vba_project)$/i.test(entry.name)) continue;
++
++        log.push(timestamp(`Found potential module stream: ${entry.fullPath}`));
++
++        const data = compound.readStream(entry);
++        if (!data.length) {
++            log.push(timestamp("  Stream is empty"));
++            continue;
++        }
++
++        const lowerName = entry.name.toLowerCase();
++        const textOffset = moduleOffsets.has(lowerName) ? moduleOffsets.get(lowerName) : 0;
++        let text = "";
++
++        const dataPreview = Array.from(data.slice(0, Math.min(64, data.length)))
++            .map((b) => b.toString(16).padStart(2, "0"))
++            .join(" ");
++        log.push(timestamp(`  Module stream (${data.length} bytes, offset ${textOffset}) starts: ${dataPreview}`));
++
++        try {
++            const sourceBytes = textOffset && textOffset < data.length ? data.subarray(textOffset) : data;
++            const decompressedBytes = decompressModuleToBytes(sourceBytes, log);
++            text = decodeToText(decompressedBytes);
++        } catch (error) {
++            log.push(timestamp(`  Primary decompression failed: ${error.message}`));
++        }
++
++        if (!text || text.length < 10 || !/[a-z]/i.test(text)) {
++            const sourceBytes = textOffset && textOffset < data.length ? data.subarray(textOffset) : data;
++            const textPreview = String.fromCharCode(...sourceBytes.slice(0, Math.min(200, sourceBytes.length)));
++            if (/Attribute VB_Name|Sub |Function /i.test(textPreview)) {
++                log.push(timestamp("  Detected uncompressed VBA code"));
++                text = decodeToText(sourceBytes);
++            } else {
++                log.push(timestamp("  Falling back to heuristic offsets..."));
++                const baseOffsets = textOffset ? [textOffset] : [];
++                for (const offset of [...baseOffsets, 0, 3, 7, 9, 12, 16]) {
++                    if (offset >= data.length) break;
++                    const sourceData = data.subarray(offset);
++                    text = decompressModule(sourceData, log);
++                    if (text && text.length > 10 && /[a-z]/i.test(text)) {
++                        log.push(timestamp(`  Heuristic offset ${offset} produced code`));
++                        break;
++                    }
++                }
++            }
++        }
++
++        if (text && text.trim().length > 0 && /[a-z]/i.test(text)) {
++            text = extractVbaSourceFromDecompressed(text);
++            if (text && text.trim().length > 0) {
++                modules.push({ name: entry.name, source: text });
++                log.push(timestamp(`  Extracted ${text.length} chars of VBA code`));
++            } else {
++                log.push(timestamp("  No valid VBA source found after filtering"));
++            }
++        } else {
++            log.push(timestamp("  No valid VBA code found"));
++        }
++    }
++
++    modules.sort((a, b) => a.name.localeCompare(b.name));
++    log.push(timestamp(`Extracted ${modules.length} module(s) from VBA project.`));
++    const rawCode = modules.map((m) => `''' Module: ${m.name} '''\n${m.source}`).join("\n\n");
++    return { modules, rawCode };
+ }
+ 
++function parseDirStream(data, log) {
++    const modules = [];
++    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
++    let offset = 0;
++
++    const preview = Array.from(data.slice(0, Math.min(32, data.length)))
++        .map((b) => b.toString(16).padStart(2, "0"))
++        .join(" ");
++    log.push(timestamp(`Dir stream: ${data.length} bytes, starts: ${preview}`));
++
++    const readUint16At = (pos) => view.getUint16(pos, true);
++    const readUint32At = (pos) => view.getUint32(pos, true);
++
++    const parseModuleAt = (startOffset) => {
++        let cursor = startOffset;
++        const ensure = (bytes) => {
++            if (cursor + bytes > data.length) throw new Error("Module record truncated");
++        };
++        const readUint16 = () => {
++            ensure(2);
++            const value = view.getUint16(cursor, true);
++            cursor += 2;
++            return value;
++        };
++        const readUint32 = () => {
++            ensure(4);
++            const value = view.getUint32(cursor, true);
++            cursor += 4;
++            return value;
++        };
++        const readBytes = (length) => {
++            ensure(length);
++            const slice = data.subarray(cursor, cursor + length);
++            cursor += length;
++            return slice;
++        };
++        const skipBytes = (length) => {
++            ensure(length);
++            cursor += length;
++        };
++
++        const moduleId = readUint16();
++        if (moduleId !== 0x0019) {
++            return null;
++        }
++        const module = { name: "", streamName: "", textOffset: 0 };
++        const nameSize = readUint32();
++        module.name = decodeToText(readBytes(nameSize)).replace(/\0/g, "").trim();
++        log.push(timestamp(`Found module name: "${module.name}"`));
++
++        let nextId = readUint16();
++        while (nextId !== 0x002b) {
++            switch (nextId) {
++                case 0x0047: {
++                    const unicodeSize = readUint32();
++                    skipBytes(unicodeSize);
++                    nextId = readUint16();
++                    break;
++                }
++                case 0x001a: {
++                    const streamSize = readUint32();
++                    module.streamName = decodeToText(readBytes(streamSize)).replace(/\0/g, "").trim();
++                    log.push(timestamp(`Module "${module.name}" stream: ${module.streamName}`));
++                    const reserved = readUint16();
++                    if (reserved !== 0x0032) {
++                        log.push(timestamp(`Unexpected MODULESTREAMNAME reserved value 0x${reserved.toString(16)}`));
++                    }
++                    const unicodeSize = readUint32();
++                    skipBytes(unicodeSize);
++                    nextId = readUint16();
++                    break;
++                }
++                case 0x001c: {
++                    const docSize = readUint32();
++                    skipBytes(docSize);
++                    const reserved = readUint16();
++                    if (reserved !== 0x0048) {
++                        log.push(timestamp(`Unexpected MODULEDOCSTRING reserved value 0x${reserved.toString(16)}`));
++                    }
++                    const unicodeSize = readUint32();
++                    skipBytes(unicodeSize);
++                    nextId = readUint16();
++                    break;
++                }
++                case 0x0031: {
++                    const size = readUint32();
++                    if (size >= 4) {
++                        module.textOffset = view.getUint32(cursor, true);
++                    }
++                    skipBytes(size);
++                    log.push(timestamp(`Module "${module.name}" offset: ${module.textOffset}`));
++                    nextId = readUint16();
++                    break;
++                }
++                case 0x001e:
++                case 0x002c:
++                case 0x0021:
++                case 0x0022:
++                case 0x0025:
++                case 0x0028: {
++                    const size = readUint32();
++                    skipBytes(size);
++                    nextId = readUint16();
++                    break;
++                }
++                default: {
++                    const size = readUint32();
++                    skipBytes(size);
++                    if (cursor + 2 <= data.length) {
++                        nextId = readUint16();
++                    } else {
++                        nextId = 0x002b;
++                    }
++                    break;
++                }
++            }
++        }
++
++        if (nextId === 0x002b) {
++            const reserved = readUint32();
++            if (reserved !== 0) {
++                log.push(timestamp(`Module "${module.name}" terminator reserved value ${reserved}`));
++            }
++        }
++
++        return { module, nextOffset: cursor };
++    };
++
++    let recordCount = 0;
++    while (offset + 6 <= data.length) {
++        const recordId = readUint16At(offset);
++        const recordSize = readUint32At(offset + 2);
++        recordCount += 1;
++
++        if (recordId === 0x0019) {
++            const parsed = parseModuleAt(offset);
++            if (parsed) {
++                modules.push(parsed.module);
++                offset = parsed.nextOffset;
++                continue;
++            }
++        }
++
++        const nextOffset = offset + 6 + recordSize;
++        if (recordSize < 0 || nextOffset > data.length) {
++            log.push(timestamp(`Suspicious record size: ${recordSize} at record ${recordCount}, stopping`));
++            break;
++        }
++
++        offset = nextOffset;
++        if (recordCount > 6000) {
++            log.push(timestamp("Record limit reached"));
++            break;
++        }
++    }
++
++    log.push(timestamp(`Parsed ${recordCount} records, found ${modules.length} module(s)`));
++    return modules;
++}
++
+ function decompressModule(buffer, log) {
+-	const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+-	
+-	// Try to detect if it's already plain text
+-	const sample = bytes.slice(0, Math.min(100, bytes.length));
+-	let printableCount = 0;
+-	for (let i = 0; i < sample.length; i++) {
+-		if ((sample[i] >= 32 && sample[i] <= 126) || sample[i] === 9 || sample[i] === 10 || sample[i] === 13) {
+-			printableCount++;
+-		}
+-	}
+-	// If more than 80% printable, assume it's already text
+-	if (printableCount / sample.length > 0.8) {
+-		return decodeToText(bytes);
+-	}
+-	
+-	if (bytes.length < 3) {
+-		return decodeToText(bytes);
+-	}
+-	
+-	// Check for compression signature (0x01)
+-	if (bytes[0] !== 0x01) {
+-		return decodeToText(bytes);
+-	}
+-	
+-	// The VBA module stream structure:
+-	// Byte 0: 0x01 (compression signature)
+-	// Bytes 1+: Series of records (ID + Size + Data)
+-	// We need to find the compressed module text
+-	
+-	// Based on the hex dump, after the 0x01 byte, we have records
+-	// Let's try decompressing everything we find that looks compressed
+-	let offset = 1;
+-	let bestResult = "";
+-	
+-	// Try to parse records and find compressed data
+-	while (offset + 6 <= bytes.length) {
+-		const recordId = bytes[offset] | (bytes[offset + 1] << 8);
+-		const recordSize = bytes[offset + 2] |
+-			((bytes[offset + 3] || 0) << 8) |
+-			((bytes[offset + 4] || 0) << 16) |
+-			((bytes[offset + 5] || 0) << 24);
+-		offset += 6;
+-		
+-		// Sanity check on record size
+-		if (recordSize <= 0 || recordSize > bytes.length || offset + recordSize > bytes.length) {
+-			break;
+-		}
+-		
+-		const recordData = bytes.subarray(offset, offset + recordSize);
+-		
+-		// Try to decompress this record
+-		try {
+-			const decompressed = decompressVbaContainer(recordData);
+-			const text = decodeToText(Uint8Array.from(decompressed));
+-			
+-			// Check if this looks like VBA code
+-			if (text.length > bestResult.length && /[a-zA-Z]{3,}/.test(text)) {
+-				bestResult = text;
+-			}
+-		} catch (e) {
+-			// This record isn't compressed data, skip it
+-		}
+-		
+-		offset += recordSize;
+-	}
+-	
+-	return bestResult || decodeToText(bytes);
++    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
++
++    const sample = bytes.slice(0, Math.min(100, bytes.length));
++    let printableCount = 0;
++    for (let i = 0; i < sample.length; i += 1) {
++        if ((sample[i] >= 32 && sample[i] <= 126) || sample[i] === 9 || sample[i] === 10 || sample[i] === 13) {
++            printableCount += 1;
++        }
++    }
++    if (sample.length && printableCount / sample.length > 0.8) {
++        return decodeToText(bytes);
++    }
++
++    if (bytes.length < 3 || bytes[0] !== 0x01) {
++        return decodeToText(bytes);
++    }
++
++    let offset = 1;
++    let bestResult = "";
++
++    while (offset + 6 <= bytes.length) {
++        const recordId = bytes[offset] | (bytes[offset + 1] << 8);
++        const recordSize =
++            bytes[offset + 2] |
++            ((bytes[offset + 3] || 0) << 8) |
++            ((bytes[offset + 4] || 0) << 16) |
++            ((bytes[offset + 5] || 0) << 24);
++        offset += 6;
++
++        if (recordSize <= 0 || recordSize > bytes.length || offset + recordSize > bytes.length) {
++            break;
++        }
++
++        const recordData = bytes.subarray(offset, offset + recordSize);
++        try {
++            const decompressed = decompressVbaContainer(recordData);
++            const text = decodeToText(Uint8Array.from(decompressed));
++            if (text.length > bestResult.length && /[a-zA-Z]{3,}/.test(text)) {
++                bestResult = text;
++            }
++        } catch (error) {
++            // ignore
++        }
++
++        offset += recordSize;
++    }
++
++    return bestResult || decodeToText(bytes);
+ }
+ 
+ function decompressModuleData(bytes) {
+-	const decompressed = decompressVbaContainer(bytes);
+-	return Array.from(decompressed);
++    const decompressed = decompressVbaContainer(bytes);
++    return Array.from(decompressed);
+ }
+ 
+ function decompressModuleToBytes(buffer, log) {
+-	const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+-	const preview = Array.from(bytes.slice(0, Math.min(16, bytes.length)))
+-		.map((b) => b.toString(16).padStart(2, "0"))
+-		.join(" ");
+-	log.push(timestamp(`Decompressing ${bytes.length} bytes: ${preview}`));
+-	const result = decompressVbaContainer(bytes, log);
+-	const resultPreview = Array.from(result.slice(0, Math.min(16, result.length)))
+-		.map((b) => b.toString(16).padStart(2, "0"))
+-		.join(" ");
+-	log.push(timestamp(`Decompressed to ${result.length} bytes: ${resultPreview}`));
+-	return result;
++    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
++    const preview = Array.from(bytes.slice(0, Math.min(16, bytes.length)))
++        .map((b) => b.toString(16).padStart(2, "0"))
++        .join(" ");
++    log.push(timestamp(`Decompressing ${bytes.length} bytes: ${preview}`));
++    const result = decompressVbaContainer(bytes, log);
++    const resultPreview = Array.from(result.slice(0, Math.min(16, result.length)))
++        .map((b) => b.toString(16).padStart(2, "0"))
++        .join(" ");
++    log.push(timestamp(`Decompressed to ${result.length} bytes: ${resultPreview}`));
++    return result;
+ }
+ 
+ function decompressVbaContainer(data, log) {
+-	const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+-	if (!bytes.length) return Uint8Array.from([]);
+-	if (bytes[0] !== 0x01) {
+-		return bytes;
+-	}
+-
+-	const decompressed = [];
+-	let compressedCurrent = 1;
++    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
++    if (!bytes.length) return Uint8Array.from([]);
++    if (bytes[0] !== 0x01) {
++        return bytes;
++    }
+ 
+-	while (compressedCurrent < bytes.length) {
+-		const compressedChunkStart = compressedCurrent;
+-		if (compressedCurrent + 2 > bytes.length) break;
+-		const header = bytes[compressedCurrent] | (bytes[compressedCurrent + 1] << 8);
+-		compressedCurrent += 2;
++    const decompressed = [];
++    let compressedCurrent = 1;
+ 
+-		const chunkSize = (header & 0x0fff) + 3;
+-		const chunkSignature = (header >> 12) & 0x07;
+-		const isCompressed = (header >> 15) & 0x01;
++    while (compressedCurrent < bytes.length) {
++        const compressedChunkStart = compressedCurrent;
++        if (compressedCurrent + 2 > bytes.length) break;
++        const header = bytes[compressedCurrent] | (bytes[compressedCurrent + 1] << 8);
++        compressedCurrent += 2;
+ 
+-		if (chunkSignature !== 0b011) {
+-			if (log) {
+-				log.push(timestamp(`Invalid chunk signature 0b${chunkSignature.toString(2).padStart(3, "0")}`));
+-			}
+-			break;
+-		}
++        const chunkSize = (header & 0x0fff) + 3;
++        const chunkSignature = (header >> 12) & 0x07;
++        const isCompressed = (header >> 15) & 0x01;
+ 
+-		const chunkEnd = Math.min(bytes.length, compressedChunkStart + chunkSize);
+-		if (!isCompressed) {
+-			const rawLength = Math.min(4096, chunkEnd - compressedCurrent);
+-			for (let i = 0; i < rawLength; i += 1) {
+-				decompressed.push(bytes[compressedCurrent++]);
+-			}
+-			compressedCurrent = chunkEnd;
+-			continue;
+-		}
++        if (chunkSignature !== 0b011) {
++            if (log) {
++                log.push(timestamp(`Invalid chunk signature 0b${chunkSignature.toString(2).padStart(3, "0")}`));
++            }
++            break;
++        }
+ 
+-		const decompressedChunkStart = decompressed.length;
+-		while (compressedCurrent < chunkEnd) {
+-			const flagByte = bytes[compressedCurrent++];
+-			for (let bitIndex = 0; bitIndex < 8; bitIndex += 1) {
+-				if (compressedCurrent >= chunkEnd) break;
+-				const flagBit = (flagByte >> bitIndex) & 1;
+-				if (flagBit === 0) {
+-					decompressed.push(bytes[compressedCurrent++]);
+-				} else {
+-					if (compressedCurrent + 1 >= chunkEnd) {
+-						compressedCurrent = chunkEnd;
+-						break;
+-					}
+-					const copyToken = bytes[compressedCurrent] | (bytes[compressedCurrent + 1] << 8);
+-					compressedCurrent += 2;
+-					const { lengthMask, offsetMask, bitCount } = copyTokenHelper(
+-						decompressed.length,
+-						decompressedChunkStart
+-					);
+-					const length = (copyToken & lengthMask) + 3;
+-					const temp1 = copyToken & offsetMask;
+-					const temp2 = 16 - bitCount;
+-					const offset = (temp1 >> temp2) + 1;
+-					const copySource = decompressed.length - offset;
+-					if (copySource < 0) {
+-						return Uint8Array.from(decompressed);
+-					}
+-					for (let i = 0; i < length; i += 1) {
+-						decompressed.push(decompressed[copySource + i]);
+-					}
+-				}
+-			}
+-		}
+-		compressedCurrent = chunkEnd;
+-	}
++        const chunkEnd = Math.min(bytes.length, compressedChunkStart + chunkSize);
++        if (!isCompressed) {
++            const rawLength = Math.min(4096, chunkEnd - compressedCurrent);
++            for (let i = 0; i < rawLength; i += 1) {
++                decompressed.push(bytes[compressedCurrent++]);
++            }
++            compressedCurrent = chunkEnd;
++            continue;
++        }
+ 
+-	return Uint8Array.from(decompressed);
++        const decompressedChunkStart = decompressed.length;
++        while (compressedCurrent < chunkEnd) {
++            const flagByte = bytes[compressedCurrent++];
++            for (let bitIndex = 0; bitIndex < 8; bitIndex += 1) {
++                if (compressedCurrent >= chunkEnd) break;
++                const flagBit = (flagByte >> bitIndex) & 1;
++                if (flagBit === 0) {
++                    decompressed.push(bytes[compressedCurrent++]);
++                } else {
++                    if (compressedCurrent + 1 >= chunkEnd) {
++                        compressedCurrent = chunkEnd;
++                        break;
++                    }
++                    const copyToken = bytes[compressedCurrent] | (bytes[compressedCurrent + 1] << 8);
++                    compressedCurrent += 2;
++                    const { lengthMask, offsetMask, bitCount } = copyTokenHelper(
++                        decompressed.length,
++                        decompressedChunkStart
++                    );
++                    const length = (copyToken & lengthMask) + 3;
++                    const temp1 = copyToken & offsetMask;
++                    const temp2 = 16 - bitCount;
++                    const offset = (temp1 >> temp2) + 1;
++                    const copySource = decompressed.length - offset;
++                    if (copySource < 0) {
++                        return Uint8Array.from(decompressed);
++                    }
++                    for (let i = 0; i < length; i += 1) {
++                        decompressed.push(decompressed[copySource + i]);
++                    }
++                }
++            }
++        }
++        compressedCurrent = chunkEnd;
++    }
++
++    return Uint8Array.from(decompressed);
+ }
+ 
+ function copyTokenHelper(decompressedCurrent, decompressedChunkStart) {
+-	let difference = decompressedCurrent - decompressedChunkStart;
+-	if (difference < 1) {
+-		difference = 1;
+-	}
+-	let bitCount = Math.ceil(Math.log2(difference));
+-	if (!Number.isFinite(bitCount)) {
+-		bitCount = 0;
+-	}
+-	bitCount = Math.max(bitCount, 4);
+-	const lengthMask = 0xffff >>> bitCount;
+-	const offsetMask = (~lengthMask) & 0xffff;
+-	return { lengthMask, offsetMask, bitCount };
++    let difference = decompressedCurrent - decompressedChunkStart;
++    if (difference < 1) {
++        difference = 1;
++    }
++    let bitCount = Math.ceil(Math.log2(difference));
++    if (!Number.isFinite(bitCount)) {
++        bitCount = 0;
++    }
++    bitCount = Math.max(bitCount, 4);
++    const lengthMask = 0xffff >>> bitCount;
++    const offsetMask = (~lengthMask) & 0xffff;
++    return { lengthMask, offsetMask, bitCount };
+ }
+ 
+ function extractVbaSourceFromDecompressed(text) {
+-	// The decompressed module stream contains metadata records followed by the actual VBA source
+-	// Look for common VBA keywords to find where the source code starts
+-	
+-	// VBA code typically contains these patterns
+-	const vbaPatterns = [
+-		/\bSub\s+\w+\s*\(/i,
+-		/\bFunction\s+\w+\s*\(/i,
+-		/\bPrivate\s+Sub\s+/i,
+-		/\bPublic\s+Sub\s+/i,
+-		/\bPrivate\s+Function\s+/i,
+-		/\bPublic\s+Function\s+/i,
+-		/\bDim\s+\w+\s+As\s+/i,
+-		/\bAttribute\s+VB_Name\s*=/i
+-	];
+-	
+-	// Try to find where actual VBA code starts
+-	let bestMatch = -1;
+-	for (const pattern of vbaPatterns) {
+-		const match = text.search(pattern);
+-		if (match !== -1 && (bestMatch === -1 || match < bestMatch)) {
+-			bestMatch = match;
+-		}
+-	}
+-	
+-	// If we found VBA code, extract from that point
+-	if (bestMatch > 0) {
+-		text = text.substring(bestMatch);
+-	}
+-	
+-	// Clean up the text - remove null bytes and excessive control chars
+-	// Keep newlines, carriage returns, and tabs
+-	text = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+-	
+-	// Remove any remaining garbage characters that appear before the code
+-	// Look for patterns like repeated non-ASCII or control sequences
+-	const lines = text.split('\n');
+-	let firstGoodLine = 0;
+-	for (let i = 0; i < lines.length; i++) {
+-		const line = lines[i].trim();
+-		// Skip empty lines
+-		if (!line) continue;
+-		// Check if this line looks like VBA code (has letters and reasonable punctuation)
+-		if (/^[A-Za-z_][\w\s'"().,=\-+*/<>:&]*$/.test(line) || 
+-		    /^(Sub|Function|Dim|Private|Public|End|Attribute)\b/i.test(line)) {
+-			firstGoodLine = i;
+-			break;
+-		}
+-	}
+-	
+-	if (firstGoodLine > 0) {
+-		text = lines.slice(firstGoodLine).join('\n');
+-	}
+-	
+-	return text.trim();
++    const vbaPatterns = [
++        /\bSub\s+\w+\s*\(/i,
++        /\bFunction\s+\w+\s*\(/i,
++        /\bPrivate\s+Sub\s+/i,
++        /\bPublic\s+Sub\s+/i,
++        /\bPrivate\s+Function\s+/i,
++        /\bPublic\s+Function\s+/i,
++        /\bDim\s+\w+\s+As\s+/i,
++        /\bAttribute\s+VB_Name\s*=/i
++    ];
++
++    let bestMatch = -1;
++    for (const pattern of vbaPatterns) {
++        const match = text.search(pattern);
++        if (match !== -1 && (bestMatch === -1 || match < bestMatch)) {
++            bestMatch = match;
++        }
++    }
++
++    if (bestMatch > 0) {
++        text = text.substring(bestMatch);
++    }
++
++    text = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
++
++    const lines = text.split("\n");
++    let firstGoodLine = 0;
++    for (let i = 0; i < lines.length; i += 1) {
++        const line = lines[i].trim();
++        if (!line) continue;
++        if (/^[A-Za-z_][\w\s'"().,=\-+*/<>:&]*$/.test(line) || /^(Sub|Function|Dim|Private|Public|End|Attribute)\b/i.test(line)) {
++            firstGoodLine = i;
++            break;
++        }
++    }
++
++    if (firstGoodLine > 0) {
++        text = lines.slice(firstGoodLine).join("\n");
++    }
++
++    return text.trim();
+ }
+ 
+ function decodeToText(buffer) {
+-	if (!buffer || buffer.length === 0) {
+-		return "";
+-	}
+-	try {
+-		return latinDecoder.decode(buffer);
+-	} catch (error) {
+-		return new TextDecoder().decode(buffer);
+-	}
++    if (!buffer || buffer.length === 0) {
++        return "";
++    }
++    try {
++        return latinDecoder.decode(buffer);
++    } catch (error) {
++        return new TextDecoder().decode(buffer);
++    }
+ }

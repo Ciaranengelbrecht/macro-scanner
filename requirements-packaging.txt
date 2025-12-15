@@ -1,0 +1,4 @@
+-r requirements.txt
+pyinstaller>=6.11
+# Optional but recommended for GUI drag & drop. Include so the bundled app supports it.
+tkinterdnd2>=0.4.3

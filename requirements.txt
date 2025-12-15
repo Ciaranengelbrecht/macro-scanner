@@ -1,0 +1,3 @@
+oletools>=0.60.1
+# Optional but enables drag & drop in the GUI
+# pip install tkinterdnd2

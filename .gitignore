@@ -1,0 +1,29 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+build/
+dist/
+*.spec
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Web build outputs
+webapp/dist/
+webapp/.cache/
+
+# macOS
+.DS_Store
+
+# VS Code
+.vscode/# Node artifacts
+webapp/node_modules/
